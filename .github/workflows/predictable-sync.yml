@@ -35,7 +35,7 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 119
+# predictable-workflow-version: 121
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
@@ -271,7 +271,10 @@ permissions:
 concurrency:
   # Keyed by the branch the run WORKS on (v102): every run is dispatched on the default branch now,
   # and a review of a pull request must not wait behind an analysis of the default branch.
-  group: ${{ inputs.command == 'agent' && format('predictable-agent-{0}', inputs.target) || format('predictable-{0}', inputs.branch != '' && format('refs/heads/{0}', inputs.branch) || github.ref) }}
+  # AND BY THE DATABASE IT WRITES (v120), when that is not production's: two Control Centers may work
+  # on one repository, each with its own database, and a slot they shared would make one wait for,
+  # or cancel, the other's run. Production's groups are left exactly as they were.
+  group: ${{ format('{0}{1}', inputs.command == 'agent' && format('predictable-agent-{0}', inputs.target) || format('predictable-{0}', inputs.branch != '' && format('refs/heads/{0}', inputs.branch) || github.ref), (inputs.database != '' && inputs.database != 'predictable-code-database') && format('@{0}', inputs.database) || '') }}
   cancel-in-progress: false
 
 jobs:
@@ -899,6 +902,19 @@ jobs:
       # or editing a spec and republishing install no dependency, and the store was the largest
       # restore of their setup. A verb left out here that does install costs time, never a result:
       # its install fetches from the registry instead.
+      # NAMED ONCE, FROM THE TREE AS CHECKED OUT (v121): the save after the run reuses this name,
+      # never hashes again. By then the session and the analysis have written into the checkout —
+      # builds, installs, a process still writing — and a file that vanishes mid-hash fails the
+      # whole job (and skips the proposal), while one that appeared names a different entry than
+      # the one restored.
+      - name: Name the dependency stores
+        id: depname
+        if: contains(fromJSON('["sync","fix","fix-agent","fix-all-agent","autofix","spec-generate","spec-implement","plugins-discover","review","agent"]'), inputs.command)
+        env:
+          DEPS: ${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/pom.xml', '**/*.gradle', '**/*.gradle.kts', '**/*.csproj', '**/packages.lock.json') }}
+        run: |
+          set -euo pipefail
+          echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
       - name: Restore the dependency stores
         id: depcache
         if: contains(fromJSON('["sync","fix","fix-agent","fix-all-agent","autofix","spec-generate","spec-implement","plugins-discover","review","agent"]'), inputs.command)
@@ -910,7 +926,7 @@ jobs:
             ~/.m2/repository
             ~/.gradle/caches/modules-2
             ~/.nuget/packages
-          key: predictable-deps-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/pom.xml', '**/*.gradle', '**/*.gradle.kts', '**/*.csproj', '**/packages.lock.json') }}
+          key: predictable-deps-${{ runner.os }}-${{ steps.depname.outputs.deps }}
           restore-keys: |
             predictable-deps-${{ runner.os }}-
 
@@ -1197,8 +1213,25 @@ jobs:
               *) return 1 ;;
             esac
           }
+          # THE PLANE'S SEGMENT (v120, #3755): nothing on production's database, else the plane's name
+          # and a slash (`staging/`), read off the database this run writes. Two Control Centers may
+          # work on one repository, and a fix of the same finding or a proposal of the same spec file
+          # would otherwise be pushed to one branch by both; a slash cannot come out of the slug after
+          # it. The plane's `planeBranchSegmentOf` is the same rule.
+          plane_segment() {
+            _pc_plane="${PREDICTABLE_DATABASE_BRANCH:-predictable-code-database}"
+            case "$_pc_plane" in
+              predictable-code-database-*) _pc_plane="${_pc_plane#predictable-code-database-}" ;;
+              *) return 0 ;;
+            esac
+            case "$_pc_plane" in
+              ''|*[!a-z0-9-]*) return 0 ;;
+            esac
+            [ "${#_pc_plane}" -le 32 ] || return 0
+            printf '%s/' "$_pc_plane"
+          }
           spec_branch_for() {
-            printf 'predictable/specs/%s' "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-80)"
+            printf 'predictable/specs/%s%s' "$(plane_segment)" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-80)"
           }
           # A FIX'S PROPOSAL BRANCH, keyed on the finding id the Control Center sent. SLUGGED,
           # because that id reaches us from an API call and a branch name is not a free-form
@@ -1210,7 +1243,7 @@ jobs:
           # `tr` and `cut` are on the runner anyway — stated so the rule is the same wherever it
           # runs, and so the plane's copy can be exact.
           fix_branch_for() {
-            printf 'predictable/propose/%s' "$(printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | LC_ALL=C cut -c1-80)"
+            printf 'predictable/propose/%s%s' "$(plane_segment)" "$(printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | LC_ALL=C cut -c1-80)"
           }
           PC_SPEC_HELPERS
           # shellcheck disable=SC1090
@@ -1264,11 +1297,14 @@ jobs:
               ''|-*|*[[:cntrl:]]*) echo "::error::'${PC_TARGET}' is not a spec id"; exit 1 ;;
             esac
             WANT="${PC_TEXT:-}"
+            # Only THIS plane's spec branches: another plane's on the same repository is not ours to
+            # continue.
+            PC_SPECS_PREFIX="predictable/specs/$(plane_segment)"
             case "$WANT" in
-              predictable/specs/*) ;;
+              "$PC_SPECS_PREFIX"*) ;;
               *) WANT="" ;;
             esac
-            case "${WANT#predictable/specs/}" in ''|*[!A-Za-z0-9._-]*) WANT="" ;; esac
+            case "${WANT#"$PC_SPECS_PREFIX"}" in ''|*[!A-Za-z0-9._-]*) WANT="" ;; esac
             if [ -n "$WANT" ]; then
               OPEN=$(gh pr list --head "$WANT" --state open --json url --jq '.[0].url // empty' 2>/dev/null || true)
               if [ -n "$OPEN" ] \
@@ -1309,7 +1345,7 @@ jobs:
           # open for review nor this loop's is REPLACED. An unreadable answer replaces too.
           FILES_BRANCH=""
           case "${PC_COMMAND}" in
-            spec-fill-descriptions) FILES_BRANCH="predictable/specs/documentation" ;;
+            spec-fill-descriptions) FILES_BRANCH="predictable/specs/$(plane_segment)documentation" ;;
           esac
           LOOP_ID="${PC_TARGET:-}"
           # Only an id's own characters are compared; anything else is no id, and continues nothing.
@@ -1539,15 +1575,25 @@ jobs:
             predictable-lean-ws-${{ env.PC_BRANCH }}-
             predictable-lean-ws-
 
+      # Named once, before the run, for the reason the dependency stores are (v121): `Name the Lean
+      # workspaces` reuses this name rather than hashing a tree the run has written into.
+      - name: Name the Lean dependencies
+        id: leanpkgsname
+        if: inputs.command != 'spec-fill-descriptions'
+        env:
+          PKGS: ${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain', '!.predictable-code/**', '!**/node_modules/**') }}
+        run: |
+          set -euo pipefail
+          echo "pkgs=$PKGS" >> "$GITHUB_OUTPUT"
       - name: Restore the Lean dependencies
         id: leanpkgs
         if: inputs.command != 'spec-fill-descriptions'
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/predictable-lean-workspaces/**/.lake/packages
-          key: predictable-lean-pkgs-${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain', '!.predictable-code/**', '!**/node_modules/**') }}-
+          key: predictable-lean-pkgs-${{ steps.leanpkgsname.outputs.pkgs }}-
           restore-keys: |
-            predictable-lean-pkgs-${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain', '!.predictable-code/**', '!**/node_modules/**') }}-
+            predictable-lean-pkgs-${{ steps.leanpkgsname.outputs.pkgs }}-
             predictable-lean-pkgs-
 
       - name: Run
@@ -3970,7 +4016,7 @@ jobs:
         env:
           REF: ${{ env.PC_BRANCH }}
           PREDICTABLE_LEAN_WORKSPACES: ${{ env.PREDICTABLE_LEAN_WORKSPACES }}
-          PKGS: ${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain', '!.predictable-code/**', '!**/node_modules/**') }}
+          PKGS: ${{ steps.leanpkgsname.outputs.pkgs }}
         run: |
           set -euo pipefail
           WS="${PREDICTABLE_LEAN_WORKSPACES:-}"
@@ -4024,7 +4070,7 @@ jobs:
             ~/.m2/repository
             ~/.gradle/caches/modules-2
             ~/.nuget/packages
-          key: predictable-deps-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock', '**/pom.xml', '**/*.gradle', '**/*.gradle.kts', '**/*.csproj', '**/packages.lock.json') }}
+          key: predictable-deps-${{ runner.os }}-${{ steps.depname.outputs.deps }}
 
       # WHAT IS PROVISIONED NOW, after the run installed whatever its languages needed. Named by
       # the SET of installed tool versions, so a run that installed nothing new names the entry it
