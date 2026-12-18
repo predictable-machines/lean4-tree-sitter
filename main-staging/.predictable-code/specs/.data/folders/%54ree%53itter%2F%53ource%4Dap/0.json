@@ -1,0 +1,1 @@
+{"defects":0,"dir":"TreeSitter/SourceMap","others":1,"page":0,"pageSize":50,"rows":[{"defects":0,"defectsByLanguage":{},"findings":[{"claim":"undecided","key":"Code.TreeSitter.SourceMap.SourceMap.traceError|il1.bounds"}],"kind":"file","name":"Lookup.lean","others":1,"path":"TreeSitter/SourceMap/Lookup.lean"}],"total":1}
