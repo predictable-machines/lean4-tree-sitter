@@ -35,7 +35,7 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 121
+# predictable-workflow-version: 122
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
@@ -95,7 +95,7 @@ on:
         # cannot decide (#2904), and reports no finding the project did not
         # have at the start (`predictable implement`, gated by `predictable spec-check`). It runs on
         # the spec's own branch while its pull request is open, so the spec and the code that meets
-        # it are ONE pull request — a draft until the gate is met. It needs the key like a fix.
+        # it are ONE pull request, proposed once the gate is met. It needs the key like a fix.
         #
         # `plugins-discover` (#2355) LOOKS FOR WHAT PREDICTABLE MISSES: an agent hunts the code for
         # defects the analysis does not report and installs a project plugin — a deterministic
@@ -129,7 +129,7 @@ on:
         # publishes the result as the analysis of the commit it checked out. Keyless, and started by
         # the Control Center alone; over an analysis another build wrote it analyses instead, since
         # that analysis is not this build's to rebuild.
-        description: "What to run: sync (analyse), fix (one deterministic fix), fix-agent (one agent fix), fix-all-agent (every defect in one agent session, into a live draft pull request), autofix (apply, with no model, the fixes the analysis already decided for the batch of defects the Control Center wrote, and propose the verified ones as one pull request), spec-new / spec-describe / requirement-add / requirement-update / requirement-remove (author a spec), spec-generate (a new spec whose requirements a model writes), spec-fill-descriptions (a model writes the specs' missing descriptions), spec-implement (an agent implements a spec until the analysis verifies it), plugins-discover (an agent writes checks for defects the analysis misses, then the run syncs with them), review (review a pull request, on its head branch), agent (the repository agent reacts to one GitHub event), or republish (rebuild the datasets over the last analysis when only module summaries changed)."
+        description: "What to run: sync (analyse), fix (one deterministic fix), fix-agent (one agent fix), fix-all-agent (every defect in one agent session; its pull request opens when the batch ends), autofix (apply, with no model, the fixes the analysis already decided for the batch of defects the Control Center wrote, and propose the verified ones as one pull request), spec-new / spec-describe / requirement-add / requirement-update / requirement-remove (author a spec), spec-generate (a new spec whose requirements a model writes), spec-fill-descriptions (a model writes the specs' missing descriptions), spec-implement (an agent implements a spec until the analysis verifies it), plugins-discover (an agent writes checks for defects the analysis misses, then the run syncs with them), review (review a pull request, on its head branch), agent (the repository agent reacts to one GitHub event), or republish (rebuild the datasets over the last analysis when only module summaries changed)."
         required: false
         default: sync
         type: string
@@ -1186,9 +1186,8 @@ jobs:
           PC_TEXT: ${{ inputs.text }}
           # The fix attempt this run is — a continuation is dispatched with the SAME one (#2306).
           PC_ATTEMPT: ${{ inputs.attempt }}
-          # `gh pr list`, so a branch is continued only while its pull request is OPEN — and one
-          # write, for `spec-implement` (#2339): the spec's open pull request is turned into a draft
-          # while its code is written. Nothing here pushes.
+          # `gh pr list`, so a branch is continued only while its pull request is OPEN. Nothing here
+          # pushes or changes a pull request.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -1289,9 +1288,9 @@ jobs:
           # closed spec pull request is not continued; the implementation starts from the dispatched
           # ref, and its spec's branch of that name is replaced.
           #
-          # THE OPEN PULL REQUEST BECOMES A DRAFT before the run starts, the one write this step makes:
-          # auto-merge would otherwise take the spec alone while its code is still being written. The
-          # Propose step marks it ready again only when the gate is met.
+          # THE OPEN PULL REQUEST IS LEFT AS IT IS (v122): it is never turned into a draft — the product
+          # opens no draft and makes none (a person's decision, 2026-12-18). A spec pull request a person
+          # started merges only after review by default (`pc-auto-merge`).
           if [ "${PC_COMMAND}" = "spec-implement" ]; then
             case "${PC_TARGET}" in
               ''|-*|*[[:cntrl:]]*) echo "::error::'${PC_TARGET}' is not a spec id"; exit 1 ;;
@@ -1312,7 +1311,6 @@ jobs:
                 echo "::notice::implementing on ${WANT}, where this spec is in review (${OPEN})"
                 git checkout -q -f -B "$WANT" "origin/${WANT}"
                 CONTINUED=yes
-                SPEC_PR="$OPEN"
               fi
             fi
             # The spec's file ON THIS CHECKOUT — the spec branch when it was continued, where the
@@ -1327,11 +1325,6 @@ jobs:
             if [ "$CONTINUED" = yes ] && [ "$(spec_branch_for "$PRE_SPEC_FILE")" != "$WANT" ]; then
               echo "::error::${PC_TARGET} on ${WANT} is ${PRE_SPEC_FILE}, whose branch is not ${WANT}; nothing is implemented"
               exit 1
-            fi
-            # Only once the run is known to proceed, so a refused one leaves the pull request as it was.
-            if [ -n "${SPEC_PR:-}" ]; then
-              gh pr ready --undo "$SPEC_PR" >/dev/null 2>&1 \
-                || echo "::warning::could not turn ${SPEC_PR} into a draft; auto-merge may take the spec before its code"
             fi
           fi
           # THE VERB THAT PROPOSES A SET OF FILES (#2103) continues its own branch: while its pull
@@ -1797,18 +1790,15 @@ jobs:
             PC_PR_HEAD="$1"
             PC_PR_TITLE="$2"
             PC_PR_BODY="$3"
-            # `$4` is the pull request's MODE, at most one: `draft` — a Fix All Defects batch's pull
-            # request opens before its work is done (#2313) — or `hold`, which asks the plane NOT to
-            # merge it on its own (#2307) and can only withdraw the auto-merge its opener chose,
-            # never arm one.
-            PC_PR_DRAFT=""
+            # `$4` is the pull request's MODE: `hold`, which asks the plane NOT to merge it on its own
+            # (#2307) and can only withdraw the auto-merge its opener chose, never arm one. There is
+            # NO draft mode (v122, a person's decision, 2026-12-18): what this opens is finished.
             PC_PR_HOLD=false
             # `$5` and `$6` (v83, #2691): ANOTHER REPOSITORY an organisation session watches, and its
             # default branch — opened by the plane alone, for this run's own branch there.
             PC_PR_REPO="${5:-}"
             PC_PR_BASE="${6:-${PC_BRANCH}}"
             case "${4:-}" in
-              draft) PC_PR_DRAFT=draft ;;
               hold) PC_PR_HOLD=true ;;
             esac
             # No plane named, or no way to mint a token (a run started by hand from GitHub's own
@@ -1824,9 +1814,9 @@ jobs:
               # BASED ON THE BRANCH THIS RAN ON: a fix or a spec of `feature/x` belongs on
               # `feature/x`, not on the default branch with every commit of `feature/x` beside it.
               jq -n --arg head "$PC_PR_HEAD" --arg base "$PC_PR_BASE" \
-                --arg title "$PC_PR_TITLE" --rawfile body "$PC_PR_BODY" --arg draft "$PC_PR_DRAFT" \
+                --arg title "$PC_PR_TITLE" --rawfile body "$PC_PR_BODY" \
                 --argjson hold "$PC_PR_HOLD" --arg repo "$PC_PR_REPO" --arg run "${PC_TARGET:-}" \
-                '{head: $head, base: $base, title: $title, body: $body, draft: ($draft == "draft"), holdAutoMerge: $hold}
+                '{head: $head, base: $base, title: $title, body: $body, holdAutoMerge: $hold}
                  + (if $repo == "" then {} else {repo: $repo, agentRun: $run} end)' \
                 > "${RUNNER_TEMP}/pc-pr-request.json"
               PC_PR_STATUS=$(curl -sS -m 60 -o "${RUNNER_TEMP}/pc-pr-answer.json" -w '%{http_code}' \
@@ -1851,10 +1841,7 @@ jobs:
             if [ "$PC_PR_HOLD" = true ]; then
               printf '\n\n<!-- predictable-code:auto-merge off method=squash -->\n' >> "$PC_PR_BODY"
             fi
-            PC_PR_DRAFT_FLAG=""
-            [ "$PC_PR_DRAFT" = "draft" ] && PC_PR_DRAFT_FLAG="--draft"
-            # shellcheck disable=SC2086
-            gh pr create $PC_PR_DRAFT_FLAG \
+            gh pr create \
               --title "$PC_PR_TITLE" \
               --body-file "$PC_PR_BODY" \
               --head "$PC_PR_HEAD" \
@@ -4767,7 +4754,8 @@ jobs:
           # → NO PULL REQUEST (v118, #4104: a feature is proposed verified, or not at all): what the
           # agent wrote is pushed to the spec's branch, kept and shown on the run, and the Control
           # Center continues the delivery on that branch in a new run (`predictable_deliver` names
-          # it). A pull request already open on the branch (an older flow's) is kept, as a draft.
+          # it). A pull request already open on the branch (an older flow's) is kept as it is, its body
+          # saying the spec is not met; it is never turned into a draft (v122).
           # ──────────────────────────────────────────────────────────────────────────
           case "${PC_PROPOSE_AS:-${PC_COMMAND}}" in
             spec-implement)
@@ -4828,7 +4816,7 @@ jobs:
                   echo "**Every requirement of this spec is verified by the analysis or tested by its linked tests, and the change added no finding.** An agent wrote the code with this repository's own key, in its own Actions (\`${TAG}\`); after each of its turns this run re-analysed the repository with \`predictable spec-check\`, and that check — not the agent — decided it was done."
                 else
                   echo "> [!WARNING]"
-                  echo "> **Not done: the analysis does not verify this spec yet**, so this pull request stays a draft. What the agent wrote is here so it is not lost; the requirements still unverified are listed below. Implement it again from the Control Center, or finish it by hand."
+                  echo "> **Not done: the analysis does not verify this spec yet**, so do not merge this pull request yet. What the agent wrote is here so it is not lost; the requirements still unverified are listed below. Implement it again from the Control Center, or finish it by hand."
                 fi
                 echo
                 cat "${RUNNER_TEMP}/pc-implement-gate.md"
@@ -4867,17 +4855,25 @@ jobs:
                 # THE PLANE'S MARKERS SURVIVE THE NEW BODY: the auto-merge intent is a marker in the
                 # body, never process memory, so a body written without it would silently drop the
                 # merge the spec's pull request was opened with.
+                # The spec-not-met hold is NOT carried over: this run decides it afresh, below.
                 gh pr view "$EXISTING" --json body --jq '.body' 2>/dev/null \
-                  | grep -o '<!-- predictable-code:[^>]*-->' > "${RUNNER_TEMP}/pc-implement-markers.txt" || true
+                  | grep -o '<!-- predictable-code:[^>]*-->' \
+                  | grep -v 'predictable-code:spec-not-met' > "${RUNNER_TEMP}/pc-implement-markers.txt" || true
                 if [ -s "${RUNNER_TEMP}/pc-implement-markers.txt" ]; then
                   { echo; cat "${RUNNER_TEMP}/pc-implement-markers.txt"; } >> "${RUNNER_TEMP}/pc-implement-body.md"
                 fi
+                # A SPEC NOT MET HOLDS ITS PULL REQUEST (v122, #3909): never a draft any more, so the
+                # hold is this marker, which the plane reads (`specNotMetOf`) and which stops an
+                # approval given earlier from merging unverified code. A met run leaves it off.
+                if [ "$OUTCOME" != "met" ]; then
+                  printf '\n<!-- predictable-code:spec-not-met -->\n' >> "${RUNNER_TEMP}/pc-implement-body.md"
+                fi
                 gh pr edit "$EXISTING" --title "$TITLE" --body-file "${RUNNER_TEMP}/pc-implement-body.md" >/dev/null \
                   || echo "::warning::could not update ${EXISTING}'s title and description"
+                # Never turned into a draft (v122): a not-met run says so, and holds it, in the body it
+                # just wrote (the spec-not-met marker above).
                 if [ "$OUTCOME" = "met" ]; then
                   pc_mark_ready "$EXISTING"
-                else
-                  gh pr ready --undo "$EXISTING" >/dev/null 2>&1 || true
                 fi
                 echo "Updated the pull request: ${EXISTING}" >> "$GITHUB_STEP_SUMMARY"
               elif [ "$OUTCOME" = "met" ]; then
@@ -4998,10 +4994,9 @@ jobs:
             }
             # FIX ALL DEFECTS (#2313): the driver already COMMITTED every round the gate verified;
             # what is left uncommitted nothing verified, so it is never staged. This step pushes those
-            # commits and opens the batch's DRAFT pull request once — a draft, so auto-merge cannot
-            # take a batch in progress. The Control Center keeps its checklist current from the run's
-            # own stream; THIS step marks it ready when the batch ends, so its end state never
-            # depends on the Control Center surviving a multi-hour batch.
+            # commits, and opens the batch's pull request ONCE, READY, when the batch ENDS with a
+            # verified fix (`marksReady`'s rule) — never a draft part-way (v122, a person's decision,
+            # 2026-12-18). A batch that continues in a new job pushes its branch and opens nothing yet.
             if [ "${PC_COMMAND}" = "fix-all-agent" ]; then
               FIX_OUTCOME=$(jq -rR 'fromjson? | objects | select(.type == "result") | .predictable_fix.outcome // empty' \
                 "${RUNNER_TEMP}/predictable-agent.ndjson" 2>/dev/null | tail -n 1 || true)
@@ -5016,8 +5011,8 @@ jobs:
               # NOTHING VERIFIED, NOTHING PROPOSED. MEASURED on staging (2026-10-20): a batch that
               # verified 0 of 27 opened draft #3 with no changed file, and the Control Center offered
               # it for review and merge. The branch is pushed only when it holds a verified commit or
-              # the batch continues in a new job (which builds on it); the draft opens only over a
-              # verified commit, as a connected machine's batch does (`syncConnectedFixAll`).
+              # the batch continues in a new job (which builds on it); the pull request opens only when
+              # the batch ends over a verified commit, as a connected machine's does (`syncConnectedFixAll`).
               if [ "${VERIFIED:-0}" -eq 0 ] && [ "$FIX_OUTCOME" != "continue" ]; then
                 {
                   echo "### Fix all defects: ${FIX_OUTCOME:-unknown}"
@@ -5029,18 +5024,21 @@ jobs:
               STALE=$(git ls-remote origin "refs/heads/${BRANCH}" | cut -f1)
               push_or_explain --force-with-lease="${BRANCH}:${STALE}"
               OPEN=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty' 2>/dev/null || true)
-              if [ -z "$OPEN" ] && [ "${VERIFIED:-0}" -gt 0 ]; then
-                printf '%s\n' "Predictable Code is fixing every defect in this repository in one agent session. The Control Center keeps this checklist current as each round is verified." \
+              # ENDED with a verified fix — every defect gone, or stuck with some fixed: `marksReady`'s
+              # rule, the count read off the driver's last round.
+              ENDED=no
+              { [ "$FIX_OUTCOME" = "fixed" ] \
+                || { [ "$FIX_OUTCOME" = "not-fixed" ] && [ "${VERIFIED:-0}" -gt 0 ]; }; } && ENDED=yes
+              if [ -z "$OPEN" ] && [ "$ENDED" = yes ]; then
+                printf '%s\n' "Predictable Code fixed these defects in one agent session; each round was verified by the analysis before it was committed." \
                   > "${RUNNER_TEMP}/pc-fix-all-body.md"
-                # THE ONE OPENER, as a draft: the plane opens it with the App's token (so the
-                # repository's CI runs on it) and keeps auto-merge off until it is marked ready.
+                # THE ONE OPENER, ready: the plane opens it with the App's token (so the repository's
+                # CI runs on it), with the auto-merge whoever started the batch chose.
                 OPEN=$(open_pull_request "$BRANCH" "Fix all defects (Predictable Code)" \
-                  "${RUNNER_TEMP}/pc-fix-all-body.md" draft | tail -n 1)
+                  "${RUNNER_TEMP}/pc-fix-all-body.md" | tail -n 1)
               fi
-              # READY when every defect is gone, or stuck with some fixed — `marksReady`'s rule, the
-              # count read off the driver's last round.
-              if [ -n "$OPEN" ] && { [ "$FIX_OUTCOME" = "fixed" ] \
-                || { [ "$FIX_OUTCOME" = "not-fixed" ] && [ "${VERIFIED:-0}" -gt 0 ]; }; }; then
+              # A pull request an older workflow opened as a draft is made ready once the batch ends.
+              if [ -n "$OPEN" ] && [ "$ENDED" = yes ]; then
                 pc_mark_ready "$OPEN"
               fi
               {
