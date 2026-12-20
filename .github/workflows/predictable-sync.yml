@@ -35,7 +35,7 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 125
+# predictable-workflow-version: 126
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
@@ -1589,6 +1589,146 @@ jobs:
             predictable-lean-pkgs-${{ steps.leanpkgsname.outputs.pkgs }}-
             predictable-lean-pkgs-
 
+      # THE AGENT'S SESSION STARTS WITH WHAT THIS REPOSITORY USES (v126). Before, it had `node` and
+      # its engine's CLI and nothing else, so a session asked to change and check the code spent its
+      # hour installing or building from nothing — engine reports #4211, #4225, #4277 and #4280 were
+      # proposed with every gate "still owed" because the runner "had no built product" or "timed out
+      # building the gate binary". Now, for the agent verb alone:
+      #
+      #  - EACH LANGUAGE THE CODE IS WRITTEN IN, as the last analysis counted its modules (the
+      #    summary's `sourceLanguages`, written by the product's one language rule; an analysis from
+      #    before that field names its findings' languages, `languageNames`, which is read instead),
+      #    is provisioned by `provision.sh install <group>` where the provisioner has a group of that
+      #    name — the same groups a sync installs on first need, restored from and kept in the
+      #    toolchain cache above, so this is a restore after the first run. A group that will not
+      #    install is said, and the session goes on without it.
+      #  - FOR A SESSION THAT MAY CHANGE THE CODE (every kind but a reply to a comment, a merged pull
+      #    request, a change of the planning, a discussion, a drawing or a crew suggestion), a LAKE
+      #    PROJECT (a `lakefile` beside a `lean-toolchain`, at the root or one level down; the one with
+      #    the most Lean sources when there are several) gets the Lean release it pins
+      #    (`provision.sh lean-toolchain`, the provisioner's own path for a project's toolchain) first
+      #    on its PATH, and its `.lake` build restored below.
+      #
+      # What is ready is written for the session's opening instructions (the Run step). Never a
+      # failure: a toolchain that is not ready costs the session time, never the run.
+      - name: Provision what this repository uses
+        id: agenttools
+        if: inputs.command == 'agent'
+        env:
+          PC_HOME: ${{ steps.toolchain.outputs.predictable_home }}
+          PC_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PC_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          READY="${RUNNER_TEMP}/pc-toolchains.txt"
+          SESSION_PATH="${RUNNER_TEMP}/pc-toolchains.path"
+          : > "$READY"
+          : > "$SESSION_PATH"
+          provision() { PREDICTABLE_HOME="$PC_HOME" "$PC_HOME/provision.sh" "$@"; }
+          ready=()
+          unavailable=()
+          # WHETHER THIS SESSION MAY CHANGE THE CODE, from its run's kind: a reply, a merged pull
+          # request, a planning change, a discussion, a drawing or a crew suggestion builds nothing,
+          # and the Lake build is a large restore it would never read.
+          EDITS_CODE=true
+          case "${PC_TARGET}" in
+            ''|*[!a-z0-9-]*) ;;
+            *)
+              KIND=$(jq -r '.event.kind // ""' ".predictable-code/.agent/runs/${PC_TARGET}.json" 2>/dev/null || true)
+              case "$KIND" in
+                issue-comment|pull-request-merged|planning-changed|discussion-opened|avatar|crew) EDITS_CODE=false ;;
+              esac
+              ;;
+          esac
+          # The languages, from the branch's own analysis, else the default branch's.
+          SUMMARY=""
+          for b in "${PC_BRANCH}" "${PC_DEFAULT_BRANCH}"; do
+            f=".predictable-code/${b}/.predictable-code/specs/.data/summary.json"
+            if [ -n "$b" ] && [ -f "$f" ]; then SUMMARY="$f"; break; fi
+          done
+          groups=$(provision groups 2>/dev/null || true)
+          if [ -n "$SUMMARY" ]; then
+            while IFS= read -r lang; do
+              case "$lang" in ''|base|codex|copilot) continue ;; esac
+              grep -qx -- "$lang" <<< "$groups" || continue
+              if provision install "$lang" >/dev/null 2>"${RUNNER_TEMP}/pc-provision-${lang}.log"; then
+                ready+=("$lang")
+              else
+                unavailable+=("$lang")
+                tail -5 "${RUNNER_TEMP}/pc-provision-${lang}.log" | sed 's/^/  | /'
+              fi
+            done < <(jq -r 'if (.sourceLanguages | type) == "array" then .sourceLanguages[].value else (.languageNames // {}) | keys[] end' "$SUMMARY" 2>/dev/null)
+          else
+            echo "no analysis of ${PC_BRANCH} or ${PC_DEFAULT_BRANCH} yet: only the agent's own toolchain is provisioned"
+          fi
+          # The Lake project, if any, the one with the most Lean sources.
+          LAKE_DIR=""
+          LEAN_NOTE=""
+          if [ "$EDITS_CODE" = true ]; then
+            best=-1
+            while IFS= read -r lakefile; do
+              dir=$(dirname "$lakefile"); dir=${dir#./}
+              [ -f "$dir/lean-toolchain" ] || continue
+              n=$(find "$dir" -name '*.lean' -not -path '*/.lake/*' 2>/dev/null | wc -l | tr -d ' ') || n=0
+              if [ "$n" -gt "$best" ]; then best=$n; LAKE_DIR=$dir; fi
+            done < <(find . -maxdepth 2 \( -name lakefile.lean -o -name lakefile.toml \) -not -path './.predictable-code/*' 2>/dev/null | sort)
+          fi
+          if [ -n "$LAKE_DIR" ]; then
+            pin=$(tr -d '[:space:]' < "$LAKE_DIR/lean-toolchain")
+            release=${pin#leanprover/lean4:}
+            release=${release#v}
+            if root=$(provision lean-toolchain "$release" 2>"${RUNNER_TEMP}/pc-provision-lean.log" | tail -1) && [ -x "$root/bin/lake" ]; then
+              printf '%s\n' "$root/bin" > "$SESSION_PATH"
+              LEAN_NOTE="Lean ${release} for the Lake project at \`${LAKE_DIR}\` (its \`lean-toolchain\`), first on your PATH (\`$root/bin\`)"
+            else
+              unavailable+=("Lean ${pin}")
+              tail -5 "${RUNNER_TEMP}/pc-provision-lean.log" | sed 's/^/  | /'
+            fi
+            echo "lake_dir=${LAKE_DIR}" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            printf 'This runner is ready for this repository — '
+            if [ "${#ready[@]}" -gt 0 ]; then printf 'the pinned toolchains for %s are installed and on your PATH; ' "${ready[*]}"; fi
+            if [ -n "$LEAN_NOTE" ]; then printf '%s; ' "$LEAN_NOTE"; fi
+            if [ -n "$LAKE_DIR" ]; then printf 'its `.lake` build is restored from the last one kept (read the step log for which), so a build rebuilds only what changed — build and run its gates before you propose; '; fi
+            if [ "${#unavailable[@]}" -gt 0 ]; then printf 'NOT available here: %s; ' "${unavailable[*]}"; fi
+            printf 'anything else you install yourself.\n'
+          } > "$READY"
+          cat "$READY"
+
+      # THE LAKE PROJECT'S BUILD (v126), restored where its `.lake` is. READ-ONLY FROM THE KEYS A
+      # LAKE PROJECT'S CI KEEPS — `lake-<os>-<hash of lean-toolchain>-<hash of lakefile.lean,
+      # lake-manifest.json>-<commit>`, the newest entry of the same pins first — and from this
+      # workflow's OWN entries, `agent-lake-…`, which no CI restores: a build an agent session made
+      # (it runs with every tool, steered by text it reads) never lands where a release build would
+      # restore it. Lake's traces are content hashes, so an older build is never wrong, only rebuilt
+      # where it differs.
+      #
+      # A REPOSITORY WITH ITS OWN `restore-lake` ACTION restores through it instead (Predictable
+      # Code's, which reads `packages/` under exactly those keys), never waiting for a tree CI is
+      # still building (`wait: false`); nothing is kept then, since its CI keeps the build.
+      - name: Restore the repository's Lake build with its own action
+        id: lakeaction
+        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir == 'packages' && hashFiles('.github/actions/restore-lake/action.yaml') != ''
+        continue-on-error: true
+        uses: ./.github/actions/restore-lake
+        with:
+          github-token: ${{ github.token }}
+          wait: "false"
+      - name: Restore the repository's Lake build
+        id: lakebuild
+        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != '' && steps.lakeaction.outcome != 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.agenttools.outputs.lake_dir }}/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-${{ github.sha }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-
+            agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-
+            lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-
+            agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-
+
       - name: Run
         id: analyse
         env:
@@ -2717,6 +2857,23 @@ jobs:
               echo "::error::the agent run ${PC_TARGET} has no request in the database, so there is nothing to react to"
               exit 1
             }
+            # WHAT THIS RUNNER HAS READY (v126, `Provision what this repository uses`), told in the
+            # session's opening instructions: the request is COPIED outside the database with that
+            # sentence appended to the agent's instructions — the record on the data branch is never
+            # written here — beside a link to the runs' `ui-graph/`, which the driver reads next to
+            # the request.
+            AGENT_SESSION_REQUEST="$AGENT_REQUEST"
+            if [ -s "${RUNNER_TEMP}/pc-toolchains.txt" ]; then
+              PC_SESSION_RUNS="${RUNNER_TEMP}/pc-session/runs"
+              mkdir -p "$PC_SESSION_RUNS"
+              ln -sfn "$PWD/.predictable-code/.agent/ui-graph" "${RUNNER_TEMP}/pc-session/ui-graph"
+              if jq --rawfile ready "${RUNNER_TEMP}/pc-toolchains.txt" \
+                '.instructions.agent = ((.instructions.agent // "") + "\n\n" + $ready)' \
+                "$AGENT_REQUEST" > "${PC_SESSION_RUNS}/${PC_TARGET}.json"; then
+                AGENT_SESSION_REQUEST="${PC_SESSION_RUNS}/${PC_TARGET}.json"
+              fi
+            fi
+            PC_SESSION_PATH_PREFIX=$(cat "${RUNNER_TEMP}/pc-toolchains.path" 2>/dev/null || true)
             PC_JOB_SECONDS=3600
             PC_NOW=$(date +%s)
             PC_STARTED="${PC_JOB_STARTED:-$PC_NOW}"
@@ -2815,10 +2972,12 @@ jobs:
                   GIT_CONFIG_VALUE_0="$PC_SESSION_GH_HEADER"
               fi
               unset PC_SESSION_GH_TOKEN PC_SESSION_GH_HEADER
+              # The project's own Lean first (v126); the launcher puts the provisioned toolchains after it.
+              if [ -n "$PC_SESSION_PATH_PREFIX" ]; then export PATH="${PC_SESSION_PATH_PREFIX}:$PATH"; fi
               # `${A[@]+"${A[@]}"}`, never `"${A[@]}"`: an EMPTY array is unbound under `set -u` in
               # the bash 3.2 a macOS runner ships, and every repository session on one died here (v104).
               predictable agent run ${PC_ORG_ARGS[@]+"${PC_ORG_ARGS[@]}"} \
-                --request "$AGENT_REQUEST" \
+                --request "$AGENT_SESSION_REQUEST" \
                 --pinned \
                 --permission-mode bypassPermissions \
                 --max-seconds "$AGENT_SECONDS" \
@@ -4051,6 +4210,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/predictable-lean-workspaces/**/.lake/packages
           key: ${{ steps.leankey.outputs.pkgs }}
+
+      # THE FIRST LAKE BUILD AN AGENT SESSION MADE (v126), kept only where nothing was restored and
+      # only under this workflow's OWN prefix, `agent-lake-…`: a CI's `lake-…` entries are its
+      # alone (a release build restores them), so an agent's build is never one of them. Every later
+      # session restores this one where its CI keeps none.
+      - name: Keep the repository's Lake build
+        if: always() && inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != '' && steps.lakebuild.outcome == 'success' && steps.lakebuild.outputs.cache-matched-key == ''
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.agenttools.outputs.lake_dir }}/.lake
+          key: agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-${{ github.sha }}
 
       # NOT WHEN THE RESTORE MATCHED THIS VERY KEY: the entry already exists, so the save could only
       # be refused — after it had archived the whole store, seconds of every run spent on nothing.
