@@ -35,7 +35,7 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 126
+# predictable-workflow-version: 127
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
@@ -590,7 +590,8 @@ jobs:
       # restored beside it ran four runs in five out of space (`No space left on device`). Started
       # in the background, right after the download, and waited for before the stores are
       # restored. Hosted runners only: a self-hosted one carries none of these. The Android SDK is
-      # KEPT: an Android project's own Gradle build below needs it.
+      # KEPT here: an Android project's own Gradle build below needs it, and whether there is one is
+      # known only after the checkout (`Wait for the runner's disk` removes it where there is none).
       - name: Free the runner's disk
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
@@ -1541,6 +1542,44 @@ jobs:
           # Never a failure: a cleanup that did not finish costs room, not the analysis.
           echo "waited ${waited}s for the cleanup: $(cat "$PC_DISK/log" 2>/dev/null || true)"
           df -h / | tail -1
+          # THE ANDROID SDK AND THE DOCKER IMAGES, once the checkout can say no build here needs them
+          # (v127). They are the image's two largest stores (12 GB and about 3 GB) and the first cleanup
+          # keeps both, so a run started with 16 GB free. An agent session that builds its repository
+          # (a Lake project's `.lake`, a second set of toolchains) ran out of room in 15 of 40 runs and
+          # then deleted them itself, mid-session. Kept wherever the tree has an Android project: an
+          # `AndroidManifest.xml`, or a Gradle file or version catalogue naming a `com.android.` plugin.
+          # A tree that cannot be listed keeps them. In the background and not waited for: nothing
+          # before the analysis or the session needs this room, and the deletion takes a minute. The
+          # paths are listed UNQUOTED: git C-quotes a non-ASCII path by default, and a quoted path
+          # neither ends in `AndroidManifest.xml` nor names a file grep can read.
+          android=unknown
+          if listed=$(git -c core.quotePath=false ls-files -- '*AndroidManifest.xml' '*.gradle' '*.gradle.kts' '*.versions.toml' 2>/dev/null); then
+            android=none
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in *AndroidManifest.xml) android="$f"; break ;; esac
+              if grep -qsF 'com.android.' -- "$f"; then android="$f"; break; fi
+            done <<< "$listed"
+          fi
+          if [ "$android" = unknown ]; then
+            echo "the tree could not be listed: the Android SDK and the Docker images are kept"
+          elif [ "$android" != none ]; then
+            echo "an Android project is here (${android}): the Android SDK and the Docker images are kept"
+          else
+            # THE IMAGES THE RUNNER CAME WITH, named here before anything else can pull one: a prune
+            # still running when the session starts would also take an image the session just
+            # pulled for its own build, before a container used it.
+            images=$(sudo docker image ls -q 2>/dev/null | sort -u | tr '\n' ' ' || true)
+            {
+              set +e
+              sudo rm -rf /usr/local/lib/android
+              echo "android rm exited $?"
+              # Word-split on purpose: one argument per image id.
+              if [ -n "${images// /}" ]; then sudo docker rmi -f $images > /dev/null 2>&1; echo "docker rmi exited $?"; fi
+            } >> "$PC_DISK/log" 2>&1 < /dev/null &
+            disown
+            echo "no Android project here: removing the Android SDK and the Docker images in the background"
+          fi
 
       # THE LEAN PROJECTS' WORKSPACES, where the analysis builds a Lean project with its own Lake
       # (`PREDICTABLE_LEAN_WORKSPACES`): the staged sources and their build, in an entry named by
@@ -2974,6 +3013,13 @@ jobs:
               unset PC_SESSION_GH_TOKEN PC_SESSION_GH_HEADER
               # The project's own Lean first (v126); the launcher puts the provisioned toolchains after it.
               if [ -n "$PC_SESSION_PATH_PREFIX" ]; then export PATH="${PC_SESSION_PATH_PREFIX}:$PATH"; fi
+              # THE TOOLCHAINS ALREADY HERE, READ BY THE SESSION'S OWN MISE (v127). A repository that
+              # pins its tools with mise has its own `make` install them, into the user's mise store:
+              # a second copy of every toolchain the steps above provisioned, which with a Lake build
+              # filled the runner's disk. mise looks for an installed version in its shared install
+              # directories before installing one, and never writes there, so what the session adds
+              # still lands in its own store and never in the toolchain cache a later run restores.
+              export MISE_SHARED_INSTALL_DIRS="${PC_HOME}/mise/installs"
               # `${A[@]+"${A[@]}"}`, never `"${A[@]}"`: an EMPTY array is unbound under `set -u` in
               # the bash 3.2 a macOS runner ships, and every repository session on one died here (v104).
               predictable agent run ${PC_ORG_ARGS[@]+"${PC_ORG_ARGS[@]}"} \
