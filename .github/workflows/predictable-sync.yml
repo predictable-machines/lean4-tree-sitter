@@ -35,7 +35,7 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 127
+# predictable-workflow-version: 129
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
@@ -157,6 +157,15 @@ on:
         # Free text from an API call, so it reaches the script through the ENVIRONMENT,
         # exactly like `prompt`.
         description: "For spec-new and spec-generate, the spec name; for spec-describe, the description; for requirement-add and requirement-update, the requirement sentence; for spec-fill-descriptions, all or the spec files, one per line; for spec-implement, the spec's branch (predictable/specs/…); for plugins-discover, what to focus on (empty for everything); for review, the pull request's base commit."
+        required: false
+        default: ""
+        type: string
+      test:
+        # THE TEST THAT PROVES AN ADDED REQUIREMENT (v128, #4499): every requirement is linked to
+        # code, so one no single function decides is written only with a test that passes on the
+        # code and fails with that code stubbed. `<file>::<name>`, the file from the repository's
+        # root. Free text from an API call, so it reaches the script through the ENVIRONMENT.
+        description: "For requirement-add, the test that proves the requirement: <file>::<name>, the file from the repository root."
         required: false
         default: ""
         type: string
@@ -1794,6 +1803,8 @@ jobs:
           # The authoring verbs' free text (#2019) — a name, a description or a requirement
           # sentence. Through the environment for the same reason as the prompt.
           PC_TEXT: ${{ inputs.text }}
+          # An added requirement's proving test, `<file>::<name>` (v128, #4499).
+          PC_TEST: ${{ inputs.test }}
           # The spec file the "Resolve an authored spec" step resolved for an edit (#2019).
           PC_PRE_SPEC_FILE: ${{ steps.spec.outputs.pre_spec_file }}
           # The finding an agent fix is about, as the Control Center keys it (#2306), and whether
@@ -3136,7 +3147,13 @@ jobs:
             predictable specs describe "${PC_TARGET}" --text "${PC_TEXT}" \
               --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
           elif [ "${PC_COMMAND}" = "requirement-add" ]; then
-            predictable specs requirements add "${PC_TARGET}" --description "${PC_TEXT}" \
+            # WITH ITS PROVING TEST when one was named (v128, #4499): the CLI runs it on the code and
+            # with that code stubbed before it writes, and refuses a behaviour with none.
+            PC_TEST_ARGS=()
+            if [ -n "${PC_TEST:-}" ]; then
+              PC_TEST_ARGS=(--test-file "${PC_TEST%%::*}" --test "${PC_TEST#*::}")
+            fi
+            predictable specs requirements add "${PC_TARGET}" --description "${PC_TEXT}" ${PC_TEST_ARGS[@]+"${PC_TEST_ARGS[@]}"} \
               --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
           # EDITING AND REMOVING a requirement (#2342), the desktop product's own two verbs: the same
           # one `.md` comes back as `filePath`, so the propose step stages it exactly as an add's.
@@ -4612,7 +4629,7 @@ jobs:
               '($agent[0]) as $a |
                ([$a.refused[]?] + ($notes | split("\n") | map(select(. != "")))) as $left |
                {run: $run, result: {
-                 outcome: (if $a.outcome == "acted" and ($a.comments | length) == 0 and ($a.labels | length) == 0 and (($a.issues // []) | length) == 0 and (($a.engineReports // []) | length) == 0 and ($opened | length) == 0 and ($pushed | length) == 0 and ($a.avatarFace == null) and (($a.crew // []) | length) == 0 and (($a.merges // []) | length) == 0 and (($a.closes // []) | length) == 0 and (($a.approves // []) | length) == 0 then "nothing" else $a.outcome end),
+                 outcome: (if $a.outcome == "acted" and ($a.comments | length) == 0 and ($a.labels | length) == 0 and (($a.issues // []) | length) == 0 and (($a.engineReports // []) | length) == 0 and ($opened | length) == 0 and ($pushed | length) == 0 and ($a.avatarFace == null) and (($a.crew // []) | length) == 0 and (($a.merges // []) | length) == 0 and (($a.closes // []) | length) == 0 and (($a.approves // []) | length) == 0 and (($a.releases // []) | length) == 0 then "nothing" else $a.outcome end),
                  title: ($a.title // null),
                  summary: ($a.summary // ""),
                  reason: (if ($left | length) > 0 then ((if $a.reason then $a.reason + "; " else "" end) + "left out: " + ($left | join("; "))) else $a.reason end),
@@ -4632,6 +4649,10 @@ jobs:
                  # THE APPROVALS OF ITS HOTFIXES (v110, #3689): its own pull requests that asked a
                  # person and that this session approved, held by the driver; the plane lifts the hold.
                  approves: ($a.approves // []),
+                 # THE RELEASES (v129, #4505): the tag and GitHub release a release session made,
+                 # and a retraction of one that failed, held by the driver; the plane checks each on
+                 # GitHub before it is written.
+                 releases: ($a.releases // []),
                  # THE HUNT (v114, #3822): what a hunt session read with and the outcome of every
                  # candidate, held by the driver; the plane says each on the session.
                  hunt: ($a.hunt // null),
