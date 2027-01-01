@@ -35,7 +35,7 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 129
+# predictable-workflow-version: 130
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
@@ -1688,6 +1688,7 @@ jobs:
               esac
               ;;
           esac
+          echo "edits_code=${EDITS_CODE}" >> "$GITHUB_OUTPUT"
           # The languages, from the branch's own analysis, else the default branch's.
           SUMMARY=""
           for b in "${PC_BRANCH}" "${PC_DEFAULT_BRANCH}"; do
@@ -1755,9 +1756,23 @@ jobs:
       # A REPOSITORY WITH ITS OWN `restore-lake` ACTION restores through it instead (Predictable
       # Code's, which reads `packages/` under exactly those keys), never waiting for a tree CI is
       # still building (`wait: false`); nothing is kept then, since its CI keeps the build.
+      # THE BRANCH'S OWN LAST SESSION BUILD FIRST (v130): a session that continues one the time limit
+      # stopped — or the next one on the same pull request — starts from the build the last one left
+      # on that branch, never a cold tree (a person's decision, 2027-01-01: every runner starts warm
+      # for its task). Kept per branch by "Keep the repository's Lake build" below.
+      - name: Restore this branch's last session build
+        id: lakebranch
+        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.agenttools.outputs.lake_dir }}/.lake
+          key: agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-${{ env.PC_BRANCH }}-${{ github.run_id }}
+          restore-keys: |
+            agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-${{ env.PC_BRANCH }}-
       - name: Restore the repository's Lake build with its own action
         id: lakeaction
-        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir == 'packages' && hashFiles('.github/actions/restore-lake/action.yaml') != ''
+        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir == 'packages' && hashFiles('.github/actions/restore-lake/action.yaml') != '' && steps.lakebranch.outputs.cache-matched-key == ''
         continue-on-error: true
         uses: ./.github/actions/restore-lake
         with:
@@ -1765,7 +1780,7 @@ jobs:
           wait: "false"
       - name: Restore the repository's Lake build
         id: lakebuild
-        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != '' && steps.lakeaction.outcome != 'success'
+        if: inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != '' && steps.lakebranch.outputs.cache-matched-key == '' && steps.lakeaction.outcome != 'success'
         continue-on-error: true
         uses: actions/cache/restore@v5
         with:
@@ -1776,6 +1791,24 @@ jobs:
             agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-
             lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-
             agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-
+
+      # WHAT THE REPOSITORY SAYS ITS CODE SESSIONS NEED WARM (v130): a repository that carries its own
+      # `.github/actions/agent-setup` action has it run here, BEFORE the session, for a session that
+      # edits code — its system packages, its front ends, its own build — so the session's time goes
+      # on the work, not on a cold build. Failing it fails nothing: the session is told in its
+      # toolchain note and builds what is missing itself.
+      - name: Prepare what this repository's code sessions need
+        id: agentsetup
+        if: inputs.command == 'agent' && steps.agenttools.outputs.edits_code == 'true' && hashFiles('.github/actions/agent-setup/action.yaml') != ''
+        continue-on-error: true
+        uses: ./.github/actions/agent-setup
+        with:
+          github-token: ${{ github.token }}
+      - name: Say what the repository's own preparation left
+        if: inputs.command == 'agent' && steps.agentsetup.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          printf '%s\n' "The repository's own agent-setup step failed on this runner (see its log): build what you need yourself before you run its gates." >> "${RUNNER_TEMP}/pc-toolchains.txt"
 
       - name: Run
         id: analyse
@@ -4274,17 +4307,37 @@ jobs:
           path: ${{ runner.temp }}/predictable-lean-workspaces/**/.lake/packages
           key: ${{ steps.leankey.outputs.pkgs }}
 
-      # THE FIRST LAKE BUILD AN AGENT SESSION MADE (v126), kept only where nothing was restored and
-      # only under this workflow's OWN prefix, `agent-lake-…`: a CI's `lake-…` entries are its
-      # alone (a release build restores them), so an agent's build is never one of them. Every later
-      # session restores this one where its CI keeps none.
+      # A SESSION'S LAKE BUILD IS KEPT FOR ITS BRANCH (v130), under this workflow's OWN prefix,
+      # `agent-lake-…`: a CI's `lake-…` entries are its alone (a release build restores them), so an
+      # agent's build is never one of them. The v126 rule kept only a first build where nothing was
+      # restored, so a partial restore was rebuilt cold by every later session and an engine pull
+      # request's session ran out of time building before it could record one digest (2027-01-01);
+      # the next session on the same branch now restores this one first. BOUNDED, because a `.lake` is
+      # gigabytes and the repository's cache is ten (review of #4560): only a session that EDITS CODE,
+      # only on a branch that is NOT the default one (its CI keeps that build), keyed by the commit the
+      # branch is at when the session ends, and never when that very entry was what it restored — so
+      # an entry is added only when a session moved its branch, and the least-recently-used eviction
+      # drops old branch builds before the CI entries every run reads.
+      - name: Name the build this session leaves
+        id: lakekeep
+        if: always() && inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != '' && steps.agenttools.outputs.edits_code == 'true'
+        env:
+          PC_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RESTORED: ${{ steps.lakebranch.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          [ -n "${PC_BRANCH:-}" ] && [ "${PC_BRANCH}" != "${PC_DEFAULT_BRANCH:-}" ] || exit 0
+          head=$(git rev-parse --verify -q "refs/remotes/origin/${PC_BRANCH}" 2>/dev/null || git rev-parse HEAD)
+          case "$head" in *[!0-9a-f]*|'') exit 0 ;; esac
+          case "${RESTORED:-}" in *"-${head}") echo "the branch's build at ${head} is already kept"; exit 0 ;; esac
+          echo "head=${head}" >> "$GITHUB_OUTPUT"
       - name: Keep the repository's Lake build
-        if: always() && inputs.command == 'agent' && steps.agenttools.outputs.lake_dir != '' && steps.lakebuild.outcome == 'success' && steps.lakebuild.outputs.cache-matched-key == ''
+        if: always() && steps.lakekeep.outputs.head != ''
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: ${{ steps.agenttools.outputs.lake_dir }}/.lake
-          key: agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-${{ github.sha }}
+          key: agent-lake-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', steps.agenttools.outputs.lake_dir)) }}-${{ hashFiles(format('{0}/lakefile.lean', steps.agenttools.outputs.lake_dir), format('{0}/lake-manifest.json', steps.agenttools.outputs.lake_dir)) }}-${{ env.PC_BRANCH }}-${{ steps.lakekeep.outputs.head }}
 
       # NOT WHEN THE RESTORE MATCHED THIS VERY KEY: the entry already exists, so the save could only
       # be refused — after it had archived the whole store, seconds of every run spent on nothing.
@@ -4665,6 +4718,9 @@ jobs:
                  # it proposed or pushed; the plane marks the pull request ready only on `met`.
                  capability: ($a.capability // null),
                  timedOut: ($a.timedOut // false),
+                 # WHAT IS LEFT (v130): the work of the session was not done when it ended, and
+                 # the plane continues the same session in a new run until it is (2027-01-01).
+                 unfinished: ($a.unfinished // null),
                  pullRequests: $opened, pushes: $pushed}}' \
               > "${RUNNER_TEMP}/pc-agent-report.json"
             PC_AGENT_OIDC=""
